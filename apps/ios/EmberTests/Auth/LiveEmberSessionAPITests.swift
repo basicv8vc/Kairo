@@ -248,6 +248,30 @@ final class LiveEmberSessionAPITests: XCTestCase {
         }
     }
 
+    func testCancelledURLRequestInsideCancelledTaskThrowsCancellationError() async {
+        register({ _ in .failure(URLError(.cancelled)) })
+        let api = makeAPI()
+        let task = Task { () async throws -> EmberMeDTO in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await api.bootstrap(accessToken: AuthFixture.token())
+        }
+        do {
+            _ = try await task.value
+            XCTFail("expected CancellationError")
+        } catch is CancellationError {
+            // Expected: cancelled task propagates CancellationError rather than misreporting transport failure.
+        } catch {
+            XCTFail("expected CancellationError, got \(error)")
+        }
+    }
+
+    func testUncancelledTaskURLErrorCancelledStillMapsToTransportFailure() async {
+        register({ _ in .failure(URLError(.cancelled)) })
+        await assertError(.transportFailure) {
+            _ = try await makeAPI().bootstrap(accessToken: AuthFixture.token())
+        }
+    }
+
     func testUnexpectedStatusIsCarriedButNotDecoded() async {
         register({ _ in .json(statusCode: 418, body: "{\"teapot\":true}") })
         await assertError(.unexpectedStatus(418)) {

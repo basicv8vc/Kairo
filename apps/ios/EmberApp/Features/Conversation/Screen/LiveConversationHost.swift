@@ -48,8 +48,13 @@ final class LiveConversationHostModel {
     private var hasCompletedInitialRecovery = false
     private var startupReadinessTask: Task<Void, Never>?
     private var startupHydrationTask: Task<Void, Never>?
+    private var startupRetryTask: Task<Void, Never>?
+    private var startupRetryToken: UUID?
+    private var networkRecoveryTask: Task<Void, Never>?
+    private var networkRecoveryToken: UUID?
     private var pendingDiscardTask: Task<Void, Never>?
     private let onClearLocalCache: (@Sendable () -> Void)?
+    private let makeNetworkRecoveryStream: (@Sendable () -> AsyncStream<Void>)?
 
     let taskStore: SessionTaskStore
     let scheduleStore: ProactiveScheduleStore
@@ -122,6 +127,7 @@ final class LiveConversationHostModel {
         deviceExecutorClock: (any CloudDeviceClock)? = nil,
         initialWarmStart: LiveConversationWarmStart? = nil,
         onClearLocalCache: (@Sendable () -> Void)? = nil,
+        makeNetworkRecoveryStream: (@Sendable () -> AsyncStream<Void>)? = nil,
         isMockMode: Bool = false,
         initialStagedAttachments: [ComposerAttachment] = [],
         environmentBadge: String = "LIVE CLOUD",
@@ -168,6 +174,7 @@ final class LiveConversationHostModel {
         self.taskPollInterval = taskPollInterval
         self.monotonicNow = monotonicNow
         self.onClearLocalCache = onClearLocalCache
+        self.makeNetworkRecoveryStream = makeNetworkRecoveryStream
         if let initialWarmStart {
             self.profile = initialWarmStart.profile
             self.snapshot = initialWarmStart.snapshot
@@ -314,7 +321,11 @@ final class LiveConversationHostModel {
             }
         }
         startupReadinessTask = readinessTask
-        await readinessTask.value
+        await withTaskCancellationHandler {
+            await readinessTask.value
+        } onCancel: {
+            readinessTask.cancel()
+        }
         if sessionGeneration == expectedGeneration {
             startupReadinessTask = nil
         }
@@ -340,13 +351,23 @@ final class LiveConversationHostModel {
             _ = await (webEvidenceWork, tasksWork, deviceWork, capabilitiesWork)
         }
         startupHydrationTask = hydrationTask
-        await hydrationTask.value
+        await withTaskCancellationHandler {
+            await hydrationTask.value
+        } onCancel: {
+            hydrationTask.cancel()
+        }
         if sessionGeneration == expectedGeneration {
             startupHydrationTask = nil
         }
     }
 
     private func clearWarmStartOnAuthFailure() async {
+        startupRetryTask?.cancel()
+        startupRetryTask = nil
+        startupRetryToken = nil
+        networkRecoveryTask?.cancel()
+        networkRecoveryTask = nil
+        networkRecoveryToken = nil
         hasAttemptedInitialStartup = false
         hasCompletedInitialBootstrap = false
         hasCompletedInitialRecovery = false
@@ -401,6 +422,7 @@ final class LiveConversationHostModel {
             applyStoredDeviceExecutorPreference(for: bootstrapProfile)
             status = nil
             refreshErrorMessage = nil
+            startNetworkRecoveryObservationIfNeeded()
             async let tasksWork: Void = syncTasksFromCloud(snapshot: loaded)
             async let deviceWork: Void = syncCloudDeviceExecutorState()
             async let capabilitiesWork: Void = refreshSchedulesAndMemoryCapabilities()
@@ -438,10 +460,19 @@ final class LiveConversationHostModel {
         let previousHydrationTask = startupHydrationTask
         previousHydrationTask?.cancel()
         startupHydrationTask = nil
+        let previousStartupRetryTask = startupRetryTask
+        previousStartupRetryTask?.cancel()
+        startupRetryTask = nil
+        startupRetryToken = nil
+        let previousNetworkRecoveryTask = networkRecoveryTask
+        previousNetworkRecoveryTask?.cancel()
+        networkRecoveryTask = nil
+        networkRecoveryToken = nil
         taskObserverTask?.cancel()
         taskObserverTask = nil
         conversationRefreshTask?.cancel()
         conversationRefreshTask = nil
+        conversationRefreshToken = nil
         scheduleArrivalTask?.cancel()
         scheduleArrivalTask = nil
         voiceController?.stopAll()
@@ -456,6 +487,12 @@ final class LiveConversationHostModel {
         }
         if let previousHydrationTask {
             _ = await previousHydrationTask.value
+        }
+        if let previousStartupRetryTask {
+            _ = await previousStartupRetryTask.value
+        }
+        if let previousNetworkRecoveryTask {
+            _ = await previousNetworkRecoveryTask.value
         }
         await enqueueDeviceExecutorOperation { [weak self] in
             await self?.cloudDeviceMonitor?.stop()
@@ -581,6 +618,12 @@ final class LiveConversationHostModel {
         startupReadinessTask = nil
         startupHydrationTask?.cancel()
         startupHydrationTask = nil
+        startupRetryTask?.cancel()
+        startupRetryTask = nil
+        startupRetryToken = nil
+        networkRecoveryTask?.cancel()
+        networkRecoveryTask = nil
+        networkRecoveryToken = nil
         pendingDiscardTask?.cancel()
         pendingDiscardTask = nil
         currentPollSessionID = UUID()
@@ -591,6 +634,7 @@ final class LiveConversationHostModel {
         streamTask = nil
         conversationRefreshTask?.cancel()
         conversationRefreshTask = nil
+        conversationRefreshToken = nil
         scheduleArrivalTask?.cancel()
         scheduleArrivalTask = nil
         taskObserverTask?.cancel()
@@ -1116,6 +1160,7 @@ final class LiveConversationHostModel {
         taskObserverTask = nil
         conversationRefreshTask?.cancel()
         conversationRefreshTask = nil
+        conversationRefreshToken = nil
         scheduleArrivalTask?.cancel()
         scheduleArrivalTask = nil
         voiceController?.stopAll()
@@ -1188,6 +1233,8 @@ final class LiveConversationHostModel {
                     return
                 }
                 await refreshConversationAndTasks()
+            } else if canRetryIncompleteStartup {
+                await start()
             } else {
                 await refreshTasks()
             }
@@ -1207,6 +1254,13 @@ final class LiveConversationHostModel {
     }
 
     func refreshConversationAndTasks() async {
+        if let inFlightStartup = startupRetryTask {
+            _ = await inFlightStartup.value
+            guard !Task.isCancelled else { return }
+            if hasCompletedInitialBootstrap, hasCompletedInitialRecovery, refreshErrorMessage == nil {
+                return
+            }
+        }
         if let inFlight = conversationRefreshTask {
             _ = await inFlight.value
             guard !Task.isCancelled else { return }
@@ -1243,6 +1297,69 @@ final class LiveConversationHostModel {
 
     private var canPerformBackgroundRefresh: Bool {
         hasCompletedInitialBootstrap && hasCompletedInitialRecovery && !isStarting && !isLoading && !isSyncingInBackground && !isSigningIn && canArmScheduleArrival
+    }
+
+    private var canRetryIncompleteStartup: Bool {
+        hasAttemptedInitialStartup
+            && (!hasCompletedInitialBootstrap || !hasCompletedInitialRecovery)
+            && !isStarting
+            && !requiresSignIn
+            && !isLoading
+            && !isSubmitting
+            && !isSigningIn
+            && !isSigningOut
+            && command != .unknownAcknowledgement
+            && rejectedDraftText == nil
+    }
+
+    private func scheduleForegroundStartupRetry() {
+        guard startupRetryTask == nil, canRetryIncompleteStartup else { return }
+        let expectedGeneration = sessionGeneration
+        let token = UUID()
+        startupRetryToken = token
+        startupRetryTask = Task { [weak self] in
+            guard let self else { return }
+            await self.start()
+            if self.sessionGeneration == expectedGeneration, self.startupRetryToken == token {
+                self.startupRetryTask = nil
+                self.startupRetryToken = nil
+            }
+        }
+    }
+
+    private func startNetworkRecoveryObservationIfNeeded() {
+        guard !isMockMode,
+              isViewVisible,
+              isSceneActive,
+              !requiresSignIn,
+              networkRecoveryTask == nil,
+              let makeNetworkRecoveryStream else { return }
+        let expectedGeneration = sessionGeneration
+        let token = UUID()
+        networkRecoveryToken = token
+        let stream = makeNetworkRecoveryStream()
+        networkRecoveryTask = Task { @MainActor [weak self] in
+            for await _ in stream {
+                guard let self,
+                      self.sessionGeneration == expectedGeneration,
+                      self.networkRecoveryToken == token,
+                      !Task.isCancelled else { break }
+                self.handleNetworkRecovery()
+            }
+            if let self, self.sessionGeneration == expectedGeneration, self.networkRecoveryToken == token {
+                self.networkRecoveryTask = nil
+                self.networkRecoveryToken = nil
+            }
+        }
+    }
+
+    private func handleNetworkRecovery() {
+        guard isViewVisible, isSceneActive, !requiresSignIn else { return }
+        if canRetryIncompleteStartup {
+            scheduleForegroundStartupRetry()
+        } else if refreshErrorMessage != nil, canPerformBackgroundRefresh {
+            scheduleForegroundRefresh()
+        }
     }
 
     private var canArmScheduleArrival: Bool {
@@ -1432,9 +1549,12 @@ final class LiveConversationHostModel {
     func handleViewAppeared() {
         isViewVisible = true
         guard isSceneActive && !requiresSignIn else { return }
+        startNetworkRecoveryObservationIfNeeded()
         if (reply == .generating || isPollingPaused) && pollTask == nil && streamTask == nil {
             isPollingPaused = false
             beginPolling()
+        } else if canRetryIncompleteStartup {
+            scheduleForegroundStartupRetry()
         } else if canPerformBackgroundRefresh {
             scheduleForegroundRefresh()
         }
@@ -1448,9 +1568,12 @@ final class LiveConversationHostModel {
     func handleSceneActive() {
         isSceneActive = true
         guard isViewVisible && !requiresSignIn else { return }
+        startNetworkRecoveryObservationIfNeeded()
         if (reply == .generating || isPollingPaused) && pollTask == nil && streamTask == nil {
             isPollingPaused = false
             beginPolling()
+        } else if canRetryIncompleteStartup {
+            scheduleForegroundStartupRetry()
         } else if canPerformBackgroundRefresh {
             scheduleForegroundRefresh()
         }
@@ -1495,6 +1618,13 @@ final class LiveConversationHostModel {
         taskObserverTask = nil
         conversationRefreshTask?.cancel()
         conversationRefreshTask = nil
+        conversationRefreshToken = nil
+        startupRetryTask?.cancel()
+        startupRetryTask = nil
+        startupRetryToken = nil
+        networkRecoveryTask?.cancel()
+        networkRecoveryTask = nil
+        networkRecoveryToken = nil
         scheduleArrivalTask?.cancel()
         scheduleArrivalTask = nil
     }
@@ -2070,6 +2200,7 @@ final class LiveConversationHostModel {
         taskObserverTask = nil
         conversationRefreshTask?.cancel()
         conversationRefreshTask = nil
+        conversationRefreshToken = nil
         scheduleArrivalTask?.cancel()
         scheduleArrivalTask = nil
         isPollingPaused = false
@@ -2244,6 +2375,7 @@ final class LiveConversationHostModel {
         taskObserverTask = nil
         conversationRefreshTask?.cancel()
         conversationRefreshTask = nil
+        conversationRefreshToken = nil
         scheduleArrivalTask?.cancel()
         scheduleArrivalTask = nil
         isPollingPaused = false
@@ -2878,7 +3010,7 @@ private struct LiveChatTabView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(Color(uiColor: .systemOrange).opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+            .background { topNoticeBannerBackground }
             .padding(.horizontal, 16)
             .padding(.top, 6)
         }
@@ -2897,12 +3029,25 @@ private struct LiveChatTabView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(Color(uiColor: .systemOrange).opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+            .background { topNoticeBannerBackground }
             .padding(.horizontal, 16)
             .padding(.top, 6)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("live-conversation-refresh-error")
         }
+    }
+
+    private var topNoticeBannerBackground: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return ZStack {
+            shape.fill(.regularMaterial)
+            shape.fill(EmberDesignTokens.surfacePaper.opacity(0.84))
+            shape.fill(Color(uiColor: .systemOrange).opacity(0.10))
+        }
+        .overlay {
+            shape.strokeBorder(Color(uiColor: .systemOrange).opacity(0.28), lineWidth: 0.75)
+        }
+        .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 4)
     }
 
     private func refreshErrorContent(_ message: String) -> some View {

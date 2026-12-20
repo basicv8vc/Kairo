@@ -151,6 +151,10 @@ public final class LiveEmberSessionAPI: EmberSessionAPI, @unchecked Sendable {
     private func send(_ request: URLRequest) async throws -> EmberAPIResponse {
         do {
             return try await client.send(request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
         } catch {
             throw Self.error(for: error)
         }

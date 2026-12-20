@@ -944,25 +944,587 @@ final class LiveConversationInstantColdLaunchTests: XCTestCase {
         )
     }
 
+    func testFailedWarmLaunchAutoRetriesWhenReturningToForeground() async throws {
+        let directory = makeTempDirectory()
+        let conversationID = AuthFixture.conversationID.uuidString.lowercased()
+        let msg1ID = "55555555-5555-4555-8555-555555555501"
+
+        register { request in
+            let path = request.url?.path ?? ""
+            let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+            let after = Int(queryItems?.first(where: { $0.name == "after" })?.value ?? "0") ?? 0
+
+            if request.httpMethod == "GET", path == "/v1/me/tasks" {
+                return .json(statusCode: 200, body: #"{"tasks":[]}"#)
+            }
+            if request.httpMethod == "GET", path == "/v1/conversations/\(conversationID)/messages" {
+                let messages = after < 1
+                    ? """
+                    {"message_id":"\(msg1ID)","sequence":1,"created_at":"2026-12-01T09:00:00Z","kind":"ember","text":"Cached reply","model_label":"deepseek-chat","simulated":false}
+                    """
+                    : ""
+                return .json(statusCode: 200, body: """
+                {
+                  "conversation_id":"\(conversationID)",
+                  "transcript_epoch":0,
+                  "messages":[\(messages)],
+                  "next_after":1,
+                  "has_more":false
+                }
+                """)
+            }
+            return .json(statusCode: 404, body: "{}")
+        }
+
+        let first = try makeHostSetup(directory: directory)
+        await first.model.start()
+        XCTAssertEqual(first.model.snapshot?.messages.count, 1)
+
+        // Relaunch offline: bootstrap fails and leaves refreshErrorMessage visible.
+        let second = try makeHostSetup(
+            directory: directory,
+            bootstrapResults: [
+                .failure(.offline),
+                .success(AuthFixture.me(transcriptEpoch: 0)),
+            ]
+        )
+        second.model.handleViewAppeared()
+        await second.model.start()
+        XCTAssertEqual(second.model.refreshErrorMessage, LiveConversationCopy.connectionUnavailable)
+
+        // Backgrounding and returning to active foreground automatically retries startup.
+        second.model.handleScenePhase(.inactive)
+        second.model.handleScenePhase(.active)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while second.model.refreshErrorMessage != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(second.model.refreshErrorMessage)
+        XCTAssertEqual(second.model.snapshot?.messages.count, 1)
+    }
+
+    func testFailedWarmLaunchAutoRetriesWhenNetworkPathRecovers() async throws {
+        let directory = makeTempDirectory()
+        let conversationID = AuthFixture.conversationID.uuidString.lowercased()
+        let msg1ID = "55555555-5555-4555-8555-555555555502"
+
+        register { request in
+            let path = request.url?.path ?? ""
+            let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+            let after = Int(queryItems?.first(where: { $0.name == "after" })?.value ?? "0") ?? 0
+
+            if request.httpMethod == "GET", path == "/v1/me/tasks" {
+                return .json(statusCode: 200, body: #"{"tasks":[]}"#)
+            }
+            if request.httpMethod == "GET", path == "/v1/conversations/\(conversationID)/messages" {
+                let messages = after < 1
+                    ? """
+                    {"message_id":"\(msg1ID)","sequence":1,"created_at":"2026-12-01T09:00:00Z","kind":"ember","text":"Cached reply","model_label":"deepseek-chat","simulated":false}
+                    """
+                    : ""
+                return .json(statusCode: 200, body: """
+                {
+                  "conversation_id":"\(conversationID)",
+                  "transcript_epoch":0,
+                  "messages":[\(messages)],
+                  "next_after":1,
+                  "has_more":false
+                }
+                """)
+            }
+            return .json(statusCode: 404, body: "{}")
+        }
+
+        let first = try makeHostSetup(directory: directory)
+        await first.model.start()
+        XCTAssertEqual(first.model.snapshot?.messages.count, 1)
+
+        var continuationBox: AsyncStream<Void>.Continuation?
+        let stream = AsyncStream<Void> { continuation in
+            continuationBox = continuation
+        }
+        defer { continuationBox?.finish() }
+
+        let second = try makeHostSetup(
+            directory: directory,
+            bootstrapResults: [
+                .failure(.offline),
+                .success(AuthFixture.me(transcriptEpoch: 0)),
+            ],
+            makeNetworkRecoveryStream: { stream }
+        )
+        second.model.handleViewAppeared()
+        await second.model.start()
+        XCTAssertEqual(second.model.refreshErrorMessage, LiveConversationCopy.connectionUnavailable)
+
+        // Emit a network path recovery tick while remaining in the foreground.
+        continuationBox?.yield(())
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while second.model.refreshErrorMessage != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(second.model.refreshErrorMessage)
+        XCTAssertEqual(second.model.snapshot?.messages.count, 1)
+    }
+
+    func testNetworkRecoveryPathSnapshotTransitions() {
+        let offline = LiveNetworkRecoveryMonitor.PathSnapshot(isSatisfied: false, interfaceSignature: "")
+        let wifi = LiveNetworkRecoveryMonitor.PathSnapshot(isSatisfied: true, interfaceSignature: "wifi:en0")
+        let wifiWithVPN = LiveNetworkRecoveryMonitor.PathSnapshot(
+            isSatisfied: true,
+            interfaceSignature: "other:utun4,wifi:en0"
+        )
+
+        XCTAssertFalse(
+            LiveNetworkRecoveryMonitor.PathSnapshot.shouldEmitRecovery(previous: nil, current: wifi),
+            "Initial baseline snapshot must never trigger a recovery tick"
+        )
+        XCTAssertTrue(
+            LiveNetworkRecoveryMonitor.PathSnapshot.shouldEmitRecovery(previous: offline, current: wifi),
+            "Transition from unsatisfied to satisfied must trigger recovery"
+        )
+        XCTAssertTrue(
+            LiveNetworkRecoveryMonitor.PathSnapshot.shouldEmitRecovery(previous: wifi, current: wifiWithVPN),
+            "Interface switch (such as VPN/proxy tunnel coming up) while satisfied must trigger recovery"
+        )
+        XCTAssertFalse(
+            LiveNetworkRecoveryMonitor.PathSnapshot.shouldEmitRecovery(previous: wifi, current: wifi),
+            "Unchanged satisfied snapshot must not re-trigger recovery"
+        )
+        XCTAssertFalse(
+            LiveNetworkRecoveryMonitor.PathSnapshot.shouldEmitRecovery(previous: wifi, current: offline),
+            "Transition to offline must not trigger recovery"
+        )
+    }
+
+    func testNetworkRecoveryTaskTokenPreventsOrphaningAcrossRapidBackgroundForeground() async throws {
+        let directory = makeTempDirectory()
+        let conversationID = AuthFixture.conversationID.uuidString.lowercased()
+        let msg1ID = "55555555-5555-4555-8555-555555555503"
+
+        register { request in
+            let path = request.url?.path ?? ""
+            let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+            let after = Int(queryItems?.first(where: { $0.name == "after" })?.value ?? "0") ?? 0
+
+            if request.httpMethod == "GET", path == "/v1/me/tasks" {
+                return .json(statusCode: 200, body: #"{"tasks":[]}"#)
+            }
+            if request.httpMethod == "GET", path == "/v1/conversations/\(conversationID)/messages" {
+                let messages = after < 1
+                    ? """
+                    {"message_id":"\(msg1ID)","sequence":1,"created_at":"2026-12-01T09:00:00Z","kind":"ember","text":"Cached reply","model_label":"deepseek-chat","simulated":false}
+                    """
+                    : ""
+                return .json(statusCode: 200, body: """
+                {
+                  "conversation_id":"\(conversationID)",
+                  "transcript_epoch":0,
+                  "messages":[\(messages)],
+                  "next_after":1,
+                  "has_more":false
+                }
+                """)
+            }
+            return .json(statusCode: 404, body: "{}")
+        }
+
+        let first = try makeHostSetup(directory: directory)
+        await first.model.start()
+
+        let streamCount = ColdLaunchLockedBox<Int>(0)
+        let terminatedCount = ColdLaunchLockedBox<Int>(0)
+        let continuations = ColdLaunchLockedBox<[AsyncStream<Void>.Continuation]>([])
+
+        let second = try makeHostSetup(
+            directory: directory,
+            bootstrapResults: [
+                .failure(.offline),
+                .failure(.offline),
+                .success(AuthFixture.me(transcriptEpoch: 0)),
+            ],
+            makeNetworkRecoveryStream: {
+                AsyncStream<Void> { continuation in
+                    streamCount.modify { $0 += 1 }
+                    continuations.modify { $0.append(continuation) }
+                    continuation.onTermination = { _ in
+                        terminatedCount.modify { $0 += 1 }
+                    }
+                }
+            }
+        )
+        defer {
+            for c in continuations.read() { c.finish() }
+        }
+
+        // First appearance creates stream #1; initial start fails offline.
+        second.model.handleViewAppeared()
+        await second.model.start()
+        XCTAssertEqual(streamCount.read(), 1)
+
+        // Rapid inactive -> active cancels stream #1 and immediately starts stream #2
+        // before stream #1's Task finishes unwinding.
+        second.model.handleScenePhase(.inactive)
+        second.model.handleScenePhase(.active)
+        XCTAssertEqual(streamCount.read(), 2)
+
+        // Let stream #1's cancelled Task finish unwinding and the failed foreground retry settle.
+        let unwindDeadline = ContinuousClock.now + .seconds(2)
+        while terminatedCount.read() < 1 && ContinuousClock.now < unwindDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+
+        // Another active transition must NOT spawn a 3rd stream because stream #2 is still owned.
+        second.model.handleScenePhase(.active)
+        XCTAssertEqual(streamCount.read(), 2)
+
+        // Emitting on stream #2 recovers the connection cleanly.
+        continuations.read().last?.yield(())
+        let recoverDeadline = ContinuousClock.now + .seconds(2)
+        while second.model.refreshErrorMessage != nil && ContinuousClock.now < recoverDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(second.model.refreshErrorMessage)
+    }
+
+    func testCancellingStartupRetryCancelsReadinessAndNextForegroundCompletesHydration() async throws {
+        let directory = makeTempDirectory()
+        let conversationID = AuthFixture.conversationID.uuidString.lowercased()
+        let msg1ID = "55555555-5555-4555-8555-555555555504"
+        let msg2ID = "55555555-5555-4555-8555-555555555514"
+        let includeNewMessage = ColdLaunchLockedBox<Bool>(false)
+        let webEvidenceFetchCount = ColdLaunchLockedBox<Int>(0)
+
+        register { request in
+            let path = request.url?.path ?? ""
+            let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+            let after = Int(queryItems?.first(where: { $0.name == "after" })?.value ?? "0") ?? 0
+
+            if request.httpMethod == "GET", path == "/v1/me/tasks" {
+                return .json(statusCode: 200, body: #"{"tasks":[]}"#)
+            }
+            if request.httpMethod == "GET", path == "/v2/conversations/\(conversationID)/web-evidence" {
+                webEvidenceFetchCount.modify { $0 += 1 }
+                return .json(statusCode: 200, body: """
+                {
+                  "conversation_id":"\(conversationID)",
+                  "transcript_epoch":0,
+                  "items":[],
+                  "next_after":\(includeNewMessage.read() ? 2 : 1),
+                  "has_more":false
+                }
+                """)
+            }
+            if request.httpMethod == "GET", path == "/v1/conversations/\(conversationID)/messages" {
+                if includeNewMessage.read(), after == 1 {
+                    return .json(statusCode: 200, body: """
+                    {
+                      "conversation_id":"\(conversationID)",
+                      "transcript_epoch":0,
+                      "messages":[
+                        {"message_id":"\(msg2ID)","sequence":2,"created_at":"2026-12-01T09:01:00Z","kind":"ember","text":"New reply after reconnect","model_label":"deepseek-chat","simulated":false}
+                      ],
+                      "next_after":2,
+                      "has_more":false
+                    }
+                    """)
+                }
+                let messages = after < 1
+                    ? """
+                    {"message_id":"\(msg1ID)","sequence":1,"created_at":"2026-12-01T09:00:00Z","kind":"ember","text":"Cached reply","model_label":"deepseek-chat","simulated":false}
+                    """
+                    : ""
+                return .json(statusCode: 200, body: """
+                {
+                  "conversation_id":"\(conversationID)",
+                  "transcript_epoch":0,
+                  "messages":[\(messages)],
+                  "next_after":1,
+                  "has_more":false
+                }
+                """)
+            }
+            return .json(statusCode: 404, body: "{}")
+        }
+
+        let first = try makeHostSetup(directory: directory)
+        await first.model.start()
+        webEvidenceFetchCount.modify { $0 = 0 }
+        includeNewMessage.modify { $0 = true }
+
+        final class BlockingBootstrapSessionAPI: EmberSessionAPI, @unchecked Sendable {
+            private let lock = NSLock()
+            private var callCount = 0
+            private var secondCallStarted: CheckedContinuation<Void, Never>?
+            private var secondCallObservedCancellation = false
+
+            var observedCancellation: Bool { lock.withLock { secondCallObservedCancellation } }
+
+            func waitForSecondCall() async {
+                let alreadyStarted = lock.withLock { callCount >= 2 }
+                if alreadyStarted { return }
+                await withCheckedContinuation { continuation in
+                    lock.withLock {
+                        if callCount >= 2 {
+                            continuation.resume()
+                        } else {
+                            secondCallStarted = continuation
+                        }
+                    }
+                }
+            }
+
+            func createSession(identityToken: String, nonce: String) async throws -> EmberSessionResponseDTO {
+                throw AuthError.invalidResponse
+            }
+
+            func refreshSession(accessToken: EmberAccessToken) async throws -> EmberSessionResponseDTO {
+                throw AuthError.invalidResponse
+            }
+
+            func logout(accessToken: EmberAccessToken) async throws {}
+
+            func bootstrap(accessToken: EmberAccessToken) async throws -> EmberMeDTO {
+                let index = lock.withLock { () -> Int in
+                    callCount += 1
+                    if callCount == 2, let waiter = secondCallStarted {
+                        secondCallStarted = nil
+                        waiter.resume()
+                    }
+                    return callCount
+                }
+
+                if index == 1 {
+                    throw AuthError.offline
+                }
+                if index == 2 {
+                    do {
+                        try await Task.sleep(for: .seconds(5))
+                    } catch is CancellationError {
+                        lock.withLock { secondCallObservedCancellation = true }
+                        throw CancellationError()
+                    }
+                }
+                return AuthFixture.me(transcriptEpoch: 0)
+            }
+        }
+
+        let blockingAPI = BlockingBootstrapSessionAPI()
+        let second = try makeHostSetup(
+            directory: directory,
+            sessionAPI: blockingAPI
+        )
+        second.model.handleViewAppeared()
+        await second.model.start()
+        XCTAssertEqual(second.model.refreshErrorMessage, LiveConversationCopy.connectionUnavailable)
+
+        // Return to foreground starts startupRetryTask (call #2, blocks in bootstrap).
+        second.model.handleScenePhase(.inactive)
+        second.model.handleScenePhase(.active)
+        await blockingAPI.waitForSecondCall()
+
+        // Backgrounding cancels startupRetryTask, which must propagate cancellation into readinessTask.
+        second.model.handleScenePhase(.inactive)
+        let cancelDeadline = ContinuousClock.now + .seconds(2)
+        while !blockingAPI.observedCancellation && ContinuousClock.now < cancelDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(
+            blockingAPI.observedCancellation,
+            "Cancelling startupRetryTask must propagate cancellation to readinessTask"
+        )
+        XCTAssertEqual(webEvidenceFetchCount.read(), 0)
+
+        // Returning to foreground again runs a fresh start() and completes full hydration.
+        second.model.handleScenePhase(.active)
+        let recoverDeadline = ContinuousClock.now + .seconds(2)
+        while (second.model.refreshErrorMessage != nil || webEvidenceFetchCount.read() == 0)
+                && ContinuousClock.now < recoverDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(second.model.refreshErrorMessage)
+        XCTAssertGreaterThanOrEqual(
+            webEvidenceFetchCount.read(),
+            1,
+            "Hydration must run once foreground startup succeeds after an earlier cancellation"
+        )
+    }
+
+    func testAuthFailureAndSignOutTerminateNetworkRecoveryObservation() async throws {
+        let directory = makeTempDirectory()
+        let conversationID = AuthFixture.conversationID.uuidString.lowercased()
+        let msg1ID = "55555555-5555-4555-8555-555555555505"
+
+        register { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET", path == "/v1/me/tasks" {
+                return .json(statusCode: 200, body: #"{"tasks":[]}"#)
+            }
+            if request.httpMethod == "GET", path == "/v1/conversations/\(conversationID)/messages" {
+                return .json(statusCode: 200, body: """
+                {
+                  "conversation_id":"\(conversationID)",
+                  "transcript_epoch":0,
+                  "messages":[
+                    {"message_id":"\(msg1ID)","sequence":1,"created_at":"2026-12-01T09:00:00Z","kind":"ember","text":"Cached reply","model_label":"deepseek-chat","simulated":false}
+                  ],
+                  "next_after":1,
+                  "has_more":false
+                }
+                """)
+            }
+            return .json(statusCode: 404, body: "{}")
+        }
+
+        // Case 1: 401 during start() enters clearWarmStartOnAuthFailure() and stops network observation.
+        let authTerminated = ColdLaunchLockedBox<Bool>(false)
+        let authContinuation = ColdLaunchLockedBox<AsyncStream<Void>.Continuation?>(nil)
+        let authSetup = try makeHostSetup(
+            directory: directory,
+            bootstrapResults: [.failure(.unauthenticated)],
+            makeNetworkRecoveryStream: {
+                AsyncStream<Void> { continuation in
+                    authContinuation.modify { $0 = continuation }
+                    continuation.onTermination = { _ in
+                        authTerminated.modify { $0 = true }
+                    }
+                }
+            }
+        )
+        defer { authContinuation.read()?.finish() }
+
+        authSetup.model.handleViewAppeared()
+        await authSetup.model.start()
+        XCTAssertTrue(authSetup.model.requiresSignIn)
+        let authDeadline = ContinuousClock.now + .seconds(2)
+        while !authTerminated.read() && ContinuousClock.now < authDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(authTerminated.read())
+
+        // Case 2: signOut() with localCleanupFailed still stops network observation.
+        let signOutTerminated = ColdLaunchLockedBox<Bool>(false)
+        let signOutContinuation = ColdLaunchLockedBox<AsyncStream<Void>.Continuation?>(nil)
+        let failingDeleteStore = InMemoryEmberSessionStore(initialRecord: AuthFixture.record())
+        failingDeleteStore.setDeleteFailure(.keychainUnavailable)
+        let signOutSetup = try makeHostSetup(
+            directory: makeTempDirectory(),
+            bootstrapResults: [.success(AuthFixture.me(transcriptEpoch: 0))],
+            sessionStore: failingDeleteStore,
+            makeNetworkRecoveryStream: {
+                AsyncStream<Void> { continuation in
+                    signOutContinuation.modify { $0 = continuation }
+                    continuation.onTermination = { _ in
+                        signOutTerminated.modify { $0 = true }
+                    }
+                }
+            }
+        )
+        defer { signOutContinuation.read()?.finish() }
+
+        signOutSetup.model.handleViewAppeared()
+        await signOutSetup.model.start()
+        await signOutSetup.model.signOut()
+        let signOutDeadline = ContinuousClock.now + .seconds(2)
+        while !signOutTerminated.read() && ContinuousClock.now < signOutDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(signOutTerminated.read())
+    }
+
+    func testRefreshConversationAndTasksDoesNotDoubleFetchWhenInFlightStartupRetrySucceeds() async throws {
+        let directory = makeTempDirectory()
+        let conversationID = AuthFixture.conversationID.uuidString.lowercased()
+        let msg1ID = "55555555-5555-4555-8555-555555555506"
+        let messagesFetchCount = ColdLaunchLockedBox<Int>(0)
+
+        register { request in
+            let path = request.url?.path ?? ""
+            let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+            let after = Int(queryItems?.first(where: { $0.name == "after" })?.value ?? "0") ?? 0
+
+            if request.httpMethod == "GET", path == "/v1/me/tasks" {
+                return .json(statusCode: 200, body: #"{"tasks":[]}"#)
+            }
+            if request.httpMethod == "GET", path == "/v1/conversations/\(conversationID)/messages" {
+                messagesFetchCount.modify { $0 += 1 }
+                let messages = after < 1
+                    ? """
+                    {"message_id":"\(msg1ID)","sequence":1,"created_at":"2026-12-01T09:00:00Z","kind":"ember","text":"Cached reply","model_label":"deepseek-chat","simulated":false}
+                    """
+                    : ""
+                return .json(statusCode: 200, body: """
+                {
+                  "conversation_id":"\(conversationID)",
+                  "transcript_epoch":0,
+                  "messages":[\(messages)],
+                  "next_after":1,
+                  "has_more":false
+                }
+                """)
+            }
+            return .json(statusCode: 404, body: "{}")
+        }
+
+        let first = try makeHostSetup(directory: directory)
+        await first.model.start()
+        messagesFetchCount.modify { $0 = 0 }
+
+        let second = try makeHostSetup(
+            directory: directory,
+            bootstrapResults: [
+                .failure(.offline),
+                .success(AuthFixture.me(transcriptEpoch: 0)),
+            ]
+        )
+        second.model.handleViewAppeared()
+        await second.model.start()
+        XCTAssertEqual(second.model.refreshErrorMessage, LiveConversationCopy.connectionUnavailable)
+
+        // Kick off foreground startupRetryTask, then immediately invoke refreshConversationAndTasks().
+        second.model.handleScenePhase(.inactive)
+        second.model.handleScenePhase(.active)
+        await second.model.refreshConversationAndTasks()
+
+        XCTAssertNil(second.model.refreshErrorMessage)
+        XCTAssertEqual(
+            messagesFetchCount.read(),
+            1,
+            "Awaiting a succeeding startupRetryTask must not trigger an immediate duplicate conversation refresh"
+        )
+    }
+
     // MARK: - Helpers
 
     private func makeHostSetup(
         directory: URL,
         bootstrapResults: [Result<EmberMeDTO, AuthError>]? = nil,
         storedRecord: EmberSessionRecord? = AuthFixture.record(),
-        isFenceArmed: Bool = false
+        sessionStore: InMemoryEmberSessionStore? = nil,
+        sessionAPI: (any EmberSessionAPI)? = nil,
+        isFenceArmed: Bool = false,
+        makeNetworkRecoveryStream: (@Sendable () -> AsyncStream<Void>)? = nil
     ) throws -> (model: LiveConversationHostModel, repository: LiveConversationRepository, cache: LiveConversationSnapshotCache) {
         let session = StubSession.make()
         sessions.append(session)
-        let api = FakeEmberSessionAPI()
-        if let bootstrapResults {
-            api.setBootstrapResults(bootstrapResults)
+        let api: any EmberSessionAPI
+        if let sessionAPI {
+            api = sessionAPI
+        } else {
+            let fakeAPI = FakeEmberSessionAPI()
+            if let bootstrapResults {
+                fakeAPI.setBootstrapResults(bootstrapResults)
+            }
+            api = fakeAPI
         }
         let transport = try EmberAuthenticatedTransport(
             baseURL: AuthFixture.baseURL,
             client: EmberAPIClient(session: session)
         )
-        let store = InMemoryEmberSessionStore(initialRecord: storedRecord)
+        let store = sessionStore ?? InMemoryEmberSessionStore(initialRecord: storedRecord)
         let fence = InMemorySessionRecoveryFence()
         if isFenceArmed {
             try fence.arm()
@@ -998,7 +1560,8 @@ final class LiveConversationInstantColdLaunchTests: XCTestCase {
             repository: repository,
             auth: auth,
             initialWarmStart: warmStart,
-            onClearLocalCache: { cache.clear() }
+            onClearLocalCache: { cache.clear() },
+            makeNetworkRecoveryStream: makeNetworkRecoveryStream
         )
         models.append(model)
         return (model, repository, cache)
