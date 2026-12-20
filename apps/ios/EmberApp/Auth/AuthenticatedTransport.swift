@@ -132,6 +132,10 @@ public struct EmberAuthenticatedTransport: Sendable {
     public func send(_ urlRequest: URLRequest) async throws -> EmberAPIResponse {
         do {
             return try await client.send(urlRequest)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
         } catch {
             throw LiveEmberSessionAPI.error(for: error)
         }
@@ -140,6 +144,10 @@ public struct EmberAuthenticatedTransport: Sendable {
     public func stream(_ urlRequest: URLRequest) async throws -> EmberAPIStreamResponse {
         do {
             return try await client.stream(urlRequest)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
         } catch {
             throw LiveEmberSessionAPI.error(for: error)
         }

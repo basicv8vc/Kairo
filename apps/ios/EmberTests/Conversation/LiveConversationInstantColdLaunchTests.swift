@@ -944,13 +944,169 @@ final class LiveConversationInstantColdLaunchTests: XCTestCase {
         )
     }
 
+    func testFailedWarmLaunchAutoRetriesWhenReturningToForeground() async throws {
+        let directory = makeTempDirectory()
+        let conversationID = AuthFixture.conversationID.uuidString.lowercased()
+        let msg1ID = "55555555-5555-4555-8555-555555555501"
+
+        register { request in
+            let path = request.url?.path ?? ""
+            let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+            let after = Int(queryItems?.first(where: { $0.name == "after" })?.value ?? "0") ?? 0
+
+            if request.httpMethod == "GET", path == "/v1/me/tasks" {
+                return .json(statusCode: 200, body: #"{"tasks":[]}"#)
+            }
+            if request.httpMethod == "GET", path == "/v1/conversations/\(conversationID)/messages" {
+                let messages = after < 1
+                    ? """
+                    {"message_id":"\(msg1ID)","sequence":1,"created_at":"2026-12-01T09:00:00Z","kind":"ember","text":"Cached reply","model_label":"deepseek-chat","simulated":false}
+                    """
+                    : ""
+                return .json(statusCode: 200, body: """
+                {
+                  "conversation_id":"\(conversationID)",
+                  "transcript_epoch":0,
+                  "messages":[\(messages)],
+                  "next_after":1,
+                  "has_more":false
+                }
+                """)
+            }
+            return .json(statusCode: 404, body: "{}")
+        }
+
+        let first = try makeHostSetup(directory: directory)
+        await first.model.start()
+        XCTAssertEqual(first.model.snapshot?.messages.count, 1)
+
+        // Relaunch offline: bootstrap fails and leaves refreshErrorMessage visible.
+        let second = try makeHostSetup(
+            directory: directory,
+            bootstrapResults: [
+                .failure(.offline),
+                .success(AuthFixture.me(transcriptEpoch: 0)),
+            ]
+        )
+        second.model.handleViewAppeared()
+        await second.model.start()
+        XCTAssertEqual(second.model.refreshErrorMessage, LiveConversationCopy.connectionUnavailable)
+
+        // Backgrounding and returning to active foreground automatically retries startup.
+        second.model.handleScenePhase(.inactive)
+        second.model.handleScenePhase(.active)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while second.model.refreshErrorMessage != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(second.model.refreshErrorMessage)
+        XCTAssertEqual(second.model.snapshot?.messages.count, 1)
+    }
+
+    func testFailedWarmLaunchAutoRetriesWhenNetworkPathRecovers() async throws {
+        let directory = makeTempDirectory()
+        let conversationID = AuthFixture.conversationID.uuidString.lowercased()
+        let msg1ID = "55555555-5555-4555-8555-555555555502"
+
+        register { request in
+            let path = request.url?.path ?? ""
+            let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+            let after = Int(queryItems?.first(where: { $0.name == "after" })?.value ?? "0") ?? 0
+
+            if request.httpMethod == "GET", path == "/v1/me/tasks" {
+                return .json(statusCode: 200, body: #"{"tasks":[]}"#)
+            }
+            if request.httpMethod == "GET", path == "/v1/conversations/\(conversationID)/messages" {
+                let messages = after < 1
+                    ? """
+                    {"message_id":"\(msg1ID)","sequence":1,"created_at":"2026-12-01T09:00:00Z","kind":"ember","text":"Cached reply","model_label":"deepseek-chat","simulated":false}
+                    """
+                    : ""
+                return .json(statusCode: 200, body: """
+                {
+                  "conversation_id":"\(conversationID)",
+                  "transcript_epoch":0,
+                  "messages":[\(messages)],
+                  "next_after":1,
+                  "has_more":false
+                }
+                """)
+            }
+            return .json(statusCode: 404, body: "{}")
+        }
+
+        let first = try makeHostSetup(directory: directory)
+        await first.model.start()
+        XCTAssertEqual(first.model.snapshot?.messages.count, 1)
+
+        var continuationBox: AsyncStream<Void>.Continuation?
+        let stream = AsyncStream<Void> { continuation in
+            continuationBox = continuation
+        }
+        defer { continuationBox?.finish() }
+
+        let second = try makeHostSetup(
+            directory: directory,
+            bootstrapResults: [
+                .failure(.offline),
+                .success(AuthFixture.me(transcriptEpoch: 0)),
+            ],
+            makeNetworkRecoveryStream: { stream }
+        )
+        second.model.handleViewAppeared()
+        await second.model.start()
+        XCTAssertEqual(second.model.refreshErrorMessage, LiveConversationCopy.connectionUnavailable)
+
+        // Emit a network path recovery tick while remaining in the foreground.
+        continuationBox?.yield(())
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while second.model.refreshErrorMessage != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(second.model.refreshErrorMessage)
+        XCTAssertEqual(second.model.snapshot?.messages.count, 1)
+    }
+
+    func testNetworkRecoveryPathSnapshotTransitions() {
+        let offline = LiveNetworkRecoveryMonitor.PathSnapshot(isSatisfied: false, interfaceSignature: "")
+        let wifi = LiveNetworkRecoveryMonitor.PathSnapshot(isSatisfied: true, interfaceSignature: "wifi:en0")
+        let wifiWithVPN = LiveNetworkRecoveryMonitor.PathSnapshot(
+            isSatisfied: true,
+            interfaceSignature: "other:utun4,wifi:en0"
+        )
+
+        XCTAssertFalse(
+            LiveNetworkRecoveryMonitor.PathSnapshot.shouldEmitRecovery(previous: nil, current: wifi),
+            "Initial baseline snapshot must never trigger a recovery tick"
+        )
+        XCTAssertTrue(
+            LiveNetworkRecoveryMonitor.PathSnapshot.shouldEmitRecovery(previous: offline, current: wifi),
+            "Transition from unsatisfied to satisfied must trigger recovery"
+        )
+        XCTAssertTrue(
+            LiveNetworkRecoveryMonitor.PathSnapshot.shouldEmitRecovery(previous: wifi, current: wifiWithVPN),
+            "Interface switch (such as VPN/proxy tunnel coming up) while satisfied must trigger recovery"
+        )
+        XCTAssertFalse(
+            LiveNetworkRecoveryMonitor.PathSnapshot.shouldEmitRecovery(previous: wifi, current: wifi),
+            "Unchanged satisfied snapshot must not re-trigger recovery"
+        )
+        XCTAssertFalse(
+            LiveNetworkRecoveryMonitor.PathSnapshot.shouldEmitRecovery(previous: wifi, current: offline),
+            "Transition to offline must not trigger recovery"
+        )
+    }
+
     // MARK: - Helpers
 
     private func makeHostSetup(
         directory: URL,
         bootstrapResults: [Result<EmberMeDTO, AuthError>]? = nil,
         storedRecord: EmberSessionRecord? = AuthFixture.record(),
-        isFenceArmed: Bool = false
+        isFenceArmed: Bool = false,
+        makeNetworkRecoveryStream: (@Sendable () -> AsyncStream<Void>)? = nil
     ) throws -> (model: LiveConversationHostModel, repository: LiveConversationRepository, cache: LiveConversationSnapshotCache) {
         let session = StubSession.make()
         sessions.append(session)
@@ -998,7 +1154,8 @@ final class LiveConversationInstantColdLaunchTests: XCTestCase {
             repository: repository,
             auth: auth,
             initialWarmStart: warmStart,
-            onClearLocalCache: { cache.clear() }
+            onClearLocalCache: { cache.clear() },
+            makeNetworkRecoveryStream: makeNetworkRecoveryStream
         )
         models.append(model)
         return (model, repository, cache)

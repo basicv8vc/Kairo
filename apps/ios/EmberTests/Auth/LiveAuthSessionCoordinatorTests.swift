@@ -608,6 +608,68 @@ final class LiveAuthSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testCancelledAuthorizedReadThrowsCancellationErrorWithoutReplay() async throws {
+        let built = try makeCoordinator(storedRecord: AuthFixture.record())
+        let attempts = Counter()
+        registrations.append(
+            StubURLProtocol.register(
+                { _ in
+                    attempts.increment()
+                    return .failure(URLError(.cancelled))
+                },
+                forHost: host
+            )
+        )
+
+        let task = Task { () async throws -> EmberAPIResponse in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await built.coordinator.authorizedRequest(.read(pathComponents: ["v1", "me"]))
+        }
+
+        do {
+            _ = try await task.value
+            XCTFail("expected CancellationError")
+        } catch is CancellationError {
+            // Expected: cancelled idempotent read must not trigger a replay or misreport transport failure.
+        } catch {
+            XCTFail("expected CancellationError, got \(error)")
+        }
+
+        XCTAssertEqual(attempts.value, 1)
+    }
+
+    func testCancelledAuthorizedWriteStillReportsUnknownWriteOutcome() async throws {
+        let built = try makeCoordinator(storedRecord: AuthFixture.record())
+        registrations.append(
+            StubURLProtocol.register(
+                { _ in .failure(URLError(.cancelled)) },
+                forHost: host
+            )
+        )
+
+        let request = EmberAuthenticatedRequest(
+            method: "POST",
+            pathComponents: ["v1", "conversations", "44444444-4444-4444-8444-444444444444", "messages"],
+            body: Data("{}".utf8),
+            contentType: "application/json",
+            idempotency: .nonIdempotent(clientSubmissionID: "submission-cancel-write")
+        )
+
+        let task = Task { () async throws -> EmberAPIResponse in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await built.coordinator.authorizedRequest(request)
+        }
+
+        do {
+            _ = try await task.value
+            XCTFail("expected unknownWriteOutcome")
+        } catch let error as AuthError {
+            XCTAssertEqual(error, .unknownWriteOutcome(clientSubmissionID: "submission-cancel-write"))
+        } catch {
+            XCTFail("expected AuthError.unknownWriteOutcome, got \(error)")
+        }
+    }
+
     func testAuthorizedRequestAfterLogoutIsRefusedWithoutTraffic() async throws {
         let built = try makeCoordinator(storedRecord: AuthFixture.record())
         let attempts = Counter()

@@ -372,10 +372,12 @@ public actor LiveAuthSessionCoordinator: RefreshingAuthSessionProvider {
         do {
             response = try await perform(urlRequest)
         } catch {
-            let authError = (error as? AuthError) ?? .transportFailure
-
             switch request.idempotency {
             case .idempotentRead:
+                if error is CancellationError || Task.isCancelled {
+                    throw CancellationError()
+                }
+                let authError = (error as? AuthError) ?? .transportFailure
                 guard authError.isTransient else { throw authError }
                 // Exactly one replay of a read. Never more, and never a replay of a write.
                 return try await perform(urlRequest)
