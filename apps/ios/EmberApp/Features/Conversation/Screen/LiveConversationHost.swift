@@ -51,6 +51,7 @@ final class LiveConversationHostModel {
     private var startupRetryTask: Task<Void, Never>?
     private var startupRetryToken: UUID?
     private var networkRecoveryTask: Task<Void, Never>?
+    private var networkRecoveryToken: UUID?
     private var pendingDiscardTask: Task<Void, Never>?
     private let onClearLocalCache: (@Sendable () -> Void)?
     private let makeNetworkRecoveryStream: (@Sendable () -> AsyncStream<Void>)?
@@ -320,7 +321,11 @@ final class LiveConversationHostModel {
             }
         }
         startupReadinessTask = readinessTask
-        await readinessTask.value
+        await withTaskCancellationHandler {
+            await readinessTask.value
+        } onCancel: {
+            readinessTask.cancel()
+        }
         if sessionGeneration == expectedGeneration {
             startupReadinessTask = nil
         }
@@ -346,13 +351,23 @@ final class LiveConversationHostModel {
             _ = await (webEvidenceWork, tasksWork, deviceWork, capabilitiesWork)
         }
         startupHydrationTask = hydrationTask
-        await hydrationTask.value
+        await withTaskCancellationHandler {
+            await hydrationTask.value
+        } onCancel: {
+            hydrationTask.cancel()
+        }
         if sessionGeneration == expectedGeneration {
             startupHydrationTask = nil
         }
     }
 
     private func clearWarmStartOnAuthFailure() async {
+        startupRetryTask?.cancel()
+        startupRetryTask = nil
+        startupRetryToken = nil
+        networkRecoveryTask?.cancel()
+        networkRecoveryTask = nil
+        networkRecoveryToken = nil
         hasAttemptedInitialStartup = false
         hasCompletedInitialBootstrap = false
         hasCompletedInitialRecovery = false
@@ -445,6 +460,14 @@ final class LiveConversationHostModel {
         let previousHydrationTask = startupHydrationTask
         previousHydrationTask?.cancel()
         startupHydrationTask = nil
+        let previousStartupRetryTask = startupRetryTask
+        previousStartupRetryTask?.cancel()
+        startupRetryTask = nil
+        startupRetryToken = nil
+        let previousNetworkRecoveryTask = networkRecoveryTask
+        previousNetworkRecoveryTask?.cancel()
+        networkRecoveryTask = nil
+        networkRecoveryToken = nil
         taskObserverTask?.cancel()
         taskObserverTask = nil
         conversationRefreshTask?.cancel()
@@ -464,6 +487,12 @@ final class LiveConversationHostModel {
         }
         if let previousHydrationTask {
             _ = await previousHydrationTask.value
+        }
+        if let previousStartupRetryTask {
+            _ = await previousStartupRetryTask.value
+        }
+        if let previousNetworkRecoveryTask {
+            _ = await previousNetworkRecoveryTask.value
         }
         await enqueueDeviceExecutorOperation { [weak self] in
             await self?.cloudDeviceMonitor?.stop()
@@ -594,6 +623,7 @@ final class LiveConversationHostModel {
         startupRetryToken = nil
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
+        networkRecoveryToken = nil
         pendingDiscardTask?.cancel()
         pendingDiscardTask = nil
         currentPollSessionID = UUID()
@@ -1227,6 +1257,9 @@ final class LiveConversationHostModel {
         if let inFlightStartup = startupRetryTask {
             _ = await inFlightStartup.value
             guard !Task.isCancelled else { return }
+            if hasCompletedInitialBootstrap, hasCompletedInitialRecovery, refreshErrorMessage == nil {
+                return
+            }
         }
         if let inFlight = conversationRefreshTask {
             _ = await inFlight.value
@@ -1302,16 +1335,20 @@ final class LiveConversationHostModel {
               networkRecoveryTask == nil,
               let makeNetworkRecoveryStream else { return }
         let expectedGeneration = sessionGeneration
+        let token = UUID()
+        networkRecoveryToken = token
         let stream = makeNetworkRecoveryStream()
         networkRecoveryTask = Task { @MainActor [weak self] in
             for await _ in stream {
                 guard let self,
                       self.sessionGeneration == expectedGeneration,
+                      self.networkRecoveryToken == token,
                       !Task.isCancelled else { break }
                 self.handleNetworkRecovery()
             }
-            if let self, self.sessionGeneration == expectedGeneration {
+            if let self, self.sessionGeneration == expectedGeneration, self.networkRecoveryToken == token {
                 self.networkRecoveryTask = nil
+                self.networkRecoveryToken = nil
             }
         }
     }
@@ -1587,6 +1624,7 @@ final class LiveConversationHostModel {
         startupRetryToken = nil
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
+        networkRecoveryToken = nil
         scheduleArrivalTask?.cancel()
         scheduleArrivalTask = nil
     }

@@ -177,7 +177,7 @@ private enum LiveComposition {
             deviceAuthProvider: auth,
             initialWarmStart: warmStart,
             onClearLocalCache: { snapshotCache.clear() },
-            makeNetworkRecoveryStream: LiveNetworkRecoveryMonitor.makeStream,
+            makeNetworkRecoveryStream: { LiveNetworkRecoveryMonitor.makeStream() },
             environmentBadge: target.environmentBadge
         )
     }

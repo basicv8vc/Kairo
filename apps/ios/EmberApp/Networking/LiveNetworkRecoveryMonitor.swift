@@ -6,7 +6,11 @@ import Network
 ///
 /// The initial `NWPathMonitor` snapshot is used purely as a baseline and never emits a tick, so
 /// starting observation never triggers a redundant request on an already-connected launch.
+/// Rapid interface bursts (such as Wi-Fi + VPN tunnel transitions) are coalesced by a short
+/// debounce window before yielding.
 enum LiveNetworkRecoveryMonitor {
+    static let defaultDebounceInterval: TimeInterval = 0.3
+
     struct PathSnapshot: Equatable, Sendable {
         let isSatisfied: Bool
         let interfaceSignature: String
@@ -30,22 +34,47 @@ enum LiveNetworkRecoveryMonitor {
         }
     }
 
-    static func makeStream() -> AsyncStream<Void> {
+    static func makeStream(debounceInterval: TimeInterval = defaultDebounceInterval) -> AsyncStream<Void> {
         AsyncStream { continuation in
             let monitor = NWPathMonitor()
             let queue = DispatchQueue(label: "ai.kairo.network-recovery", qos: .utility)
             var previous: PathSnapshot?
+            var pendingEmit: DispatchWorkItem?
+            var isTerminated = false
 
             monitor.pathUpdateHandler = { path in
+                guard !isTerminated else { return }
                 let current = PathSnapshot(path: path)
                 let shouldEmit = PathSnapshot.shouldEmitRecovery(previous: previous, current: current)
                 previous = current
-                if shouldEmit {
+
+                if !current.isSatisfied {
+                    pendingEmit?.cancel()
+                    pendingEmit = nil
+                    return
+                }
+                guard shouldEmit else { return }
+
+                pendingEmit?.cancel()
+                if debounceInterval <= 0 {
+                    continuation.yield(())
+                    return
+                }
+                let workItem = DispatchWorkItem {
+                    guard !isTerminated else { return }
+                    pendingEmit = nil
                     continuation.yield(())
                 }
+                pendingEmit = workItem
+                queue.asyncAfter(deadline: .now() + debounceInterval, execute: workItem)
             }
 
             continuation.onTermination = { _ in
+                queue.async {
+                    isTerminated = true
+                    pendingEmit?.cancel()
+                    pendingEmit = nil
+                }
                 monitor.cancel()
             }
 
